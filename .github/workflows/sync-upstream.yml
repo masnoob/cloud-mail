@@ -1,10 +1,6 @@
 name: Sync upstream updates
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - ".github/workflows/sync-upstream.yml"
   workflow_dispatch:
   schedule:
     # Weekly on Monday at 03:23 UTC.
@@ -63,12 +59,24 @@ jobs:
       - name: Open or update pull request
         if: steps.upstream.outputs.has_updates == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
 
           branch="upstream-sync/main"
+          cat > pr-body.md <<'EOF'
+          Automated PR to review upstream updates from maillab/cloud-mail before they enter this fork.
+
+          Review carefully before merging, especially:
+          - .github/workflows/
+          - mail-worker/wrangler*.toml
+          - mail-worker/
+          - mail-vue/
+
+          Merging changes under mail-worker/ or mail-vue/ can trigger the Cloudflare deployment workflow.
+          EOF
+
           existing_pr="$(gh pr list \
             --repo "$GITHUB_REPOSITORY" \
             --head "$GITHUB_REPOSITORY_OWNER:$branch" \
@@ -86,12 +94,4 @@ jobs:
             --head "$branch" \
             --base main \
             --title "Sync upstream cloud-mail updates" \
-            --body "Automated PR to review upstream updates from maillab/cloud-mail before they enter this fork.
-
-Review carefully before merging, especially:
-- .github/workflows/
-- mail-worker/wrangler*.toml
-- mail-worker/
-- mail-vue/
-
-Merging changes under mail-worker/ or mail-vue/ can trigger the Cloudflare deployment workflow."
+            --body-file pr-body.md
