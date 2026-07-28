@@ -1,6 +1,10 @@
 name: Sync upstream updates
 
 on:
+  push:
+    branches: [ main ]
+    paths:
+      - ".github/workflows/sync-upstream.yml"
   workflow_dispatch:
   schedule:
     # Weekly on Monday at 03:23 UTC.
