@@ -1,9 +1,8 @@
-name: Sync upstream updates
+name: Review stable Cloud Mail releases
 
 on:
   workflow_dispatch:
   schedule:
-    # Weekly on Monday at 03:23 UTC.
     - cron: "23 3 * * 1"
 
 permissions:
@@ -15,83 +14,62 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-upstream:
-    name: Open PR for upstream changes
+  propose:
+    if: github.repository == 'masnoob/cloud-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout fork
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check upstream
-        id: upstream
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          git remote add upstream https://github.com/maillab/cloud-mail.git
-          git fetch upstream main
-
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "has_updates=false" >> "$GITHUB_OUTPUT"
-            echo "No upstream changes to sync."
-            exit 0
-          fi
-
-          echo "has_updates=true" >> "$GITHUB_OUTPUT"
-
-      - name: Prepare sync branch
-        if: steps.upstream.outputs.has_updates == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          branch="upstream-sync/main"
-          git switch -c "$branch"
-          git merge --no-edit upstream/main
-          git push --force-with-lease origin "$branch"
-
-      - name: Open or update pull request
-        if: steps.upstream.outputs.has_updates == 'true'
+      - uses: actions/checkout@v4
+      - name: Propose the latest stable application snapshot
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-
-          branch="upstream-sync/main"
-          cat > pr-body.md <<'EOF'
-          Automated PR to review upstream updates from maillab/cloud-mail before they enter this fork.
-
-          Review carefully before merging, especially:
-          - .github/workflows/
-          - mail-worker/wrangler*.toml
-          - mail-worker/
-          - mail-vue/
-
-          Merging changes under mail-worker/ or mail-vue/ can trigger the Cloudflare deployment workflow.
-          EOF
-
-          existing_pr="$(gh pr list \
-            --repo "$GITHUB_REPOSITORY" \
-            --head "$GITHUB_REPOSITORY_OWNER:$branch" \
-            --state open \
-            --json number \
-            --jq '.[0].number // empty')"
-
-          if [ -n "$existing_pr" ]; then
-            echo "Existing upstream sync PR #$existing_pr updated."
+          repo=maillab/cloud-mail
+          tag=$(gh api "repos/$repo/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          branch="upstream-sync/$tag"
+          marker=.github/cloud-mail-release
+          # Refuse to replace local application changes since the last reviewed snapshot.
+          if [[ -f "$marker" ]]; then
+            read -r previous vue worker < "$marker"
+            [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            [[ "$tag" != "$previous" ]] || exit 0
+            [[ "$(printf '%s\n' "$previous" "$tag" | sort -V | tail -1)" == "$tag" ]] || exit 1
+          else
+            vue=c404e4ccfc2017fcc5923f0247bad6cb19a67c29
+            worker=cb460e20a250cda258b2deb0ff0f4f1d00371852
+          fi
+          if [[ $(git rev-parse HEAD:mail-vue) != "$vue" || $(git rev-parse HEAD:mail-worker) != "$worker" ]]; then
+            echo "::error::Local application changes require manual reconciliation."
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 "https://github.com/$repo.git" "refs/tags/$tag"
+          source_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          # Only stage the two application trees. Never run upstream scripts or import workflows.
+          git restore --source="$source_sha" --staged -- mail-vue mail-worker
+          tree=$(git write-tree)
+          for dir in mail-vue mail-worker; do
+            [[ $(git rev-parse "$tree:$dir") == $(git rev-parse "$source_sha:$dir") ]] || exit 1
+          done
+          printf '%s %s %s\n' "$tag" "$(git rev-parse "$tree:mail-vue")" "$(git rev-parse "$tree:mail-worker")" > "$marker"
+          git add "$marker"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update Cloud Mail to $tag" -m "Source $source_sha"
+          existing=$(gh pr list --base main --head "$branch" --state all --json number --jq 'length')
+          if [[ "$existing" != 0 ]]; then
+            echo "A proposal already exists for $tag. Reopen it manually if declined."
             exit 0
           fi
-
-          gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --head "$branch" \
-            --base main \
-            --title "Sync upstream cloud-mail updates" \
-            --body-file pr-body.md
+          remote=$(git ls-remote origin "refs/heads/$branch")
+          if [[ -z "$remote" ]]; then
+            git push origin "HEAD:refs/heads/$branch"
+          else
+            git fetch --depth=1 origin "refs/heads/$branch"
+            [[ $(git rev-parse 'FETCH_HEAD^{tree}') == $(git rev-parse 'HEAD^{tree}') ]] || exit 1
+          fi
+          gh pr create --base main --head "$branch" --draft \
+            --title "Update Cloud Mail to $tag" \
+            --body "Release https://github.com/$repo/releases/tag/$tag ($source_sha). Review Worker bindings, migrations, dependencies and deployment workflow compatibility before merging. Merging triggers production deployment."
